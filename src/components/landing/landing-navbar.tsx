@@ -50,12 +50,6 @@ export function LandingNavbar({
           >
             Nasıl Çalışır?
           </a>
-          <a
-            href="#deneyimler"
-            className="hover:text-[#2F5BFF] transition-colors"
-          >
-            Öğrenci Yorumları
-          </a>
         </nav>
 
         {/* CTA Buttons */}
