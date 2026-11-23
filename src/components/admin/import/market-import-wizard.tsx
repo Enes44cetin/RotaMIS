@@ -15,15 +15,24 @@ import {
   Check,
   RotateCcw,
   Layers,
+  AlertTriangle,
+  Sparkles,
+  Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   parseMarketCsvText,
   normalizeSliceForImport,
+  pickPreferredSliceKey,
+  detectCareerForCsv,
+  checkCareerCsvMismatch,
   SAMPLE_DEVELOPER_MARKET_CSV,
   type NormalizedMarketSkillItem,
 } from "@/lib/market/csv-parser";
-import { importMarketDataAction } from "@/actions/admin/import";
+import {
+  importMarketDataAction,
+  separateEcommerceAndRestoreDeveloperAction,
+} from "@/actions/admin/import";
 import { SkillRadar } from "@/components/charts/skill-radar";
 
 interface CareerPathOption {
@@ -47,6 +56,7 @@ interface BatchHistoryItem {
 interface MarketImportWizardProps {
   careerPaths: CareerPathOption[];
   recentBatches: BatchHistoryItem[];
+  hasMixedDeveloperData?: boolean;
 }
 
 interface EditableSkillRow extends NormalizedMarketSkillItem {
@@ -56,6 +66,7 @@ interface EditableSkillRow extends NormalizedMarketSkillItem {
 export function MarketImportWizard({
   careerPaths,
   recentBatches,
+  hasMixedDeveloperData = false,
 }: MarketImportWizardProps) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -64,36 +75,36 @@ export function MarketImportWizard({
   const [csvText, setCsvText] = useState<string>("");
   const [fileName, setFileName] = useState<string>("");
 
-  const devCareer = careerPaths.find(
-    (c) =>
-      c.slug === "software-developer" ||
-      c.name_tr.toLowerCase().includes("yazılım") ||
-      c.name_tr.toLowerCase().includes("geliştirici")
-  );
   const [careerMode, setCareerMode] = useState<"existing_career" | "new_career">(
-    devCareer ? "existing_career" : "new_career"
+    "new_career"
   );
   const [selectedCareerId, setSelectedCareerId] = useState<string>(
-    devCareer?.id || careerPaths[0]?.id || ""
+    careerPaths[0]?.id || ""
   );
   const [newCareerName, setNewCareerName] = useState<string>("");
   const [newCareerDesc, setNewCareerDesc] = useState<string>("");
+  const [confirmOverwrite, setConfirmOverwrite] = useState<boolean>(false);
+  const [autoDetectedNotice, setAutoDetectedNotice] = useState<string | null>(
+    null
+  );
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [isRepairing, setIsRepairing] = useState<boolean>(false);
 
   const parsedCsv = useMemo(() => {
     if (!csvText.trim()) return { rows: [], slices: [] };
     return parseMarketCsvText(csvText);
   }, [csvText]);
 
-  const [selectedSliceKey, setSelectedSliceKey] = useState<string>(
-    "Yerel__Geliştirici"
-  );
+  const [selectedSliceKey, setSelectedSliceKey] = useState<string>("");
 
   const activeSliceKey = useMemo(() => {
-    if (parsedCsv.slices.some((s) => s.key === selectedSliceKey)) {
+    if (
+      selectedSliceKey &&
+      parsedCsv.slices.some((s) => s.key === selectedSliceKey)
+    ) {
       return selectedSliceKey;
     }
-    return parsedCsv.slices[0]?.key || "";
+    return pickPreferredSliceKey(parsedCsv.slices);
   }, [parsedCsv.slices, selectedSliceKey]);
 
   const normalized = useMemo(() => {
@@ -105,8 +116,28 @@ export function MarketImportWizard({
         scopeWarning: null,
       };
     }
-    return normalizeSliceForImport(parsedCsv.rows, activeSliceKey, false, 6);
+    return normalizeSliceForImport(parsedCsv.rows, activeSliceKey, false, 6, 12);
   }, [parsedCsv.rows, activeSliceKey]);
+
+  const detection = useMemo(() => {
+    if (parsedCsv.rows.length === 0) {
+      return {
+        detectedRoleName: null,
+        matchedCareerId: null,
+        matchedCareerName: null,
+        shouldCreateNewCareer: false,
+        suggestedNewCareerName: "",
+        suggestedNewCareerDesc: "",
+        detectionSource: "none" as const,
+      };
+    }
+    return detectCareerForCsv(
+      fileName,
+      parsedCsv.slices,
+      parsedCsv.rows,
+      careerPaths
+    );
+  }, [fileName, parsedCsv.slices, parsedCsv.rows, careerPaths]);
 
   const [customOverrides, setCustomOverrides] = useState<
     Record<
@@ -123,7 +154,7 @@ export function MarketImportWizard({
       const ov = customOverrides[sk.slug];
       return {
         ...sk,
-        included: ov?.included ?? true,
+        included: ov?.included ?? sk.isCoreCheckup,
         isRadarAxis: ov?.isRadarAxis ?? sk.isRadarAxis,
       };
     });
@@ -152,6 +183,22 @@ export function MarketImportWizard({
     [workingRows]
   );
 
+  const selectedCareerObj = useMemo(
+    () => careerPaths.find((c) => c.id === selectedCareerId),
+    [careerPaths, selectedCareerId]
+  );
+
+  const mismatchInfo = useMemo(() => {
+    if (careerMode !== "existing_career" || workingRows.length === 0) {
+      return { hasMismatch: false, reason: null, suggestedCareerName: null };
+    }
+    return checkCareerCsvMismatch({
+      selectedCareer: selectedCareerObj,
+      detection,
+      radarSkills: radarRows,
+    });
+  }, [careerMode, workingRows.length, selectedCareerObj, detection, radarRows]);
+
   const radarPreviewData = useMemo(
     () =>
       radarRows.map((r) => ({
@@ -171,11 +218,8 @@ export function MarketImportWizard({
     if (careerMode === "new_career") {
       return newCareerName.trim() || "Yeni Meslek";
     }
-    return (
-      careerPaths.find((c) => c.id === selectedCareerId)?.name_tr ||
-      "Seçili Meslek"
-    );
-  }, [careerMode, newCareerName, careerPaths, selectedCareerId]);
+    return selectedCareerObj?.name_tr || "Seçili Meslek";
+  }, [careerMode, newCareerName, selectedCareerObj]);
 
   function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -192,7 +236,41 @@ export function MarketImportWizard({
       }
       setCsvText(content);
       setCustomOverrides({});
-      toast.success(`"${file.name}" okundu (${check.rows.length} satır analiz edildi).`);
+      setConfirmOverwrite(false);
+      setSelectedSliceKey(pickPreferredSliceKey(check.slices));
+
+      const det = detectCareerForCsv(
+        file.name,
+        check.slices,
+        check.rows,
+        careerPaths
+      );
+
+      if (det.shouldCreateNewCareer && det.suggestedNewCareerName) {
+        setCareerMode("new_career");
+        setNewCareerName(det.suggestedNewCareerName);
+        setNewCareerDesc(det.suggestedNewCareerDesc);
+        setAutoDetectedNotice(
+          `Dosyadan "${det.suggestedNewCareerName}" yeni mesleği algılandı. Mevcut mesleklerin üzerine yazılmaması için otomatik olarak "+ Yeni Meslek Ekle" moduna geçildi.`
+        );
+        toast.success(
+          `"${det.suggestedNewCareerName}" yeni meslek olarak algılandı (${check.rows.length} satır).`
+        );
+      } else if (det.matchedCareerId) {
+        setCareerMode("existing_career");
+        setSelectedCareerId(det.matchedCareerId);
+        setAutoDetectedNotice(
+          `Dosya mevcut "${det.matchedCareerName}" mesleği ile eşleşti.`
+        );
+        toast.success(
+          `"${file.name}" okundu (${det.matchedCareerName} · ${check.rows.length} satır).`
+        );
+      } else {
+        setAutoDetectedNotice(null);
+        toast.success(
+          `"${file.name}" okundu (${check.rows.length} satır analiz edildi). Lütfen hedef mesleği kontrol edin.`
+        );
+      }
     };
     reader.readAsText(file, "utf-8");
   }
@@ -201,9 +279,43 @@ export function MarketImportWizard({
     setCsvText("");
     setFileName("");
     setCustomOverrides({});
+    setConfirmOverwrite(false);
+    setAutoDetectedNotice(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
+  }
+
+  function handleSwitchToSuggestedNewCareer() {
+    const suggested =
+      mismatchInfo.suggestedCareerName ||
+      detection.suggestedNewCareerName ||
+      "Yeni Kariyer Rotası";
+    setCareerMode("new_career");
+    if (!newCareerName.trim()) {
+      setNewCareerName(suggested);
+    }
+    if (!newCareerDesc.trim() && detection.suggestedNewCareerDesc) {
+      setNewCareerDesc(detection.suggestedNewCareerDesc);
+    }
+    setConfirmOverwrite(false);
+    toast.success(`"+ Yeni Meslek Ekle (${suggested})" moduna geçildi.`);
+  }
+
+  async function handleSeparateEcommerceAndRestoreDev() {
+    setIsRepairing(true);
+    const res = await separateEcommerceAndRestoreDeveloperAction();
+    setIsRepairing(false);
+
+    if (!res.success) {
+      toast.error(res.error || "Onarım sırasında hata oluştu.");
+      return;
+    }
+
+    toast.success(
+      `Veritabanı onarıldı! "E-Ticaret Uzmanı" ayrı bir meslek olarak açıldı ve "Yazılım Geliştirici" orijinal 12 konusuna (43 ilan) geri yüklendi.`
+    );
+    router.refresh();
   }
 
   function handleToggleIncluded(slug: string, currentVal: boolean) {
@@ -215,6 +327,22 @@ export function MarketImportWizard({
         ...(currentVal ? { isRadarAxis: false } : {}),
       },
     }));
+  }
+
+  function handleSelectAllComplementary(selectAll: boolean) {
+    const nextOverrides: Record<
+      string,
+      Partial<{ included: boolean; isRadarAxis: boolean }>
+    > = {};
+    for (const sk of normalized.skills) {
+      const currentRadar =
+        customOverrides[sk.slug]?.isRadarAxis ?? sk.isRadarAxis;
+      nextOverrides[sk.slug] = {
+        isRadarAxis: currentRadar,
+        included: selectAll ? true : currentRadar || sk.isCoreCheckup,
+      };
+    }
+    setCustomOverrides(nextOverrides);
   }
 
   function handleToggleRadarAxis(slug: string, currentVal: boolean) {
@@ -251,6 +379,16 @@ export function MarketImportWizard({
       toast.error("Lütfen yeni meslek için geçerli bir isim girin.");
       return;
     }
+    if (
+      careerMode === "existing_career" &&
+      mismatchInfo.hasMismatch &&
+      !confirmOverwrite
+    ) {
+      toast.error(
+        "Seçili meslek ile yüklenen dosya arasında uyumsuzluk tespit edildi. Lütfen '+ Yeni Meslek Ekle' moduna geçin veya üzerine yazma onay kutusunu işaretleyin."
+      );
+      return;
+    }
     if (includedRows.length < 3) {
       toast.error("En az 3 yetkinlik seçilmelidir.");
       return;
@@ -273,9 +411,13 @@ export function MarketImportWizard({
         careerMode === "new_career" ? newCareerDesc : undefined,
       fileName: fileName || "sektor_analizi.csv",
       marketScope: piyasa || "Yerel",
-      roleFilter: rol || "Geliştirici",
+      roleFilter:
+        careerMode === "new_career"
+          ? newCareerName.trim()
+          : rol || "Geliştirici",
       totalPostings: normalized.totalPostings,
       scopeWarning: normalized.scopeWarning,
+      confirmOverwrite,
       skills: includedRows.map((r) => ({
         slug: r.slug,
         nameTr: r.nameTr,
@@ -291,7 +433,7 @@ export function MarketImportWizard({
         importance: r.importance,
         isRadarAxis: r.isRadarAxis,
         axisOrder: r.axisOrder,
-        isCoreCheckup: r.isCoreCheckup,
+        isCoreCheckup: true,
         promptTr: r.promptTr,
       })),
     });
@@ -304,7 +446,7 @@ export function MarketImportWizard({
     }
 
     toast.success(
-      `"${res.careerName}" rotası güncellendi! ${res.importedCount} yetkinlik ve ${res.radarCount} radar ekseni kaydedildi.`
+      `"${res.careerName}" rotası kaydedildi! ${res.importedCount} yetkinlik ve ${res.radarCount} radar ekseni aktif.`
     );
     router.refresh();
     router.push(`/admin/matrix?career=${res.careerPathId}`);
@@ -322,6 +464,49 @@ export function MarketImportWizard({
         className="hidden"
       />
 
+      {/* CANLI VERİTABANI ONARIM KARTI (Yazılım Geliştirici içine karışan E-Ticaret verisi varsa gösterilir) */}
+      {hasMixedDeveloperData && (
+        <div className="bg-amber-50/90 rounded-3xl p-5 border-2 border-amber-300/90 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3.5">
+            <div className="w-10 h-10 rounded-2xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Wrench className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-xs font-black text-amber-950 uppercase tracking-wide">
+                Canlı Veritabanı Veri Ayrıştırma &amp; Onarım Aracı
+              </div>
+              <p className="text-xs text-amber-900 leading-relaxed max-w-2xl">
+                <strong>Yazılım Geliştirici</strong> rotası üzerine yazılmış olan{" "}
+                <strong>E-Ticaret Uzmanı</strong> verilerini tek tıkla yeni{" "}
+                <strong>&ldquo;E-Ticaret Uzmanı&rdquo;</strong> meslek kartına
+                taşıyabilir ve <strong>Yazılım Geliştirici</strong> rotasını
+                orijinal 12 yazılım konusuna (43 iş ilanı) geri
+                döndürebilirsiniz.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={isRepairing}
+            onClick={() => void handleSeparateEcommerceAndRestoreDev()}
+            className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-[#0B1F4D] hover:bg-slate-900 text-white text-xs font-extrabold shadow-md cursor-pointer transition-all shrink-0 disabled:opacity-60"
+          >
+            {isRepairing ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Ayrıştırılıyor...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles className="w-4 h-4 text-amber-300" />
+                <span>İki Mesleği Ayır ve Onar</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
       {/* ADIM 1: HEDEF MESLEK & CSV DOSYASI SEÇİMİ */}
       <div className="bg-white rounded-3xl p-6 border border-slate-200/80 shadow-xs">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
@@ -337,7 +522,10 @@ export function MarketImportWizard({
                 <div className="inline-flex rounded-xl p-0.5 bg-slate-200/80 text-[11px] font-bold">
                   <button
                     type="button"
-                    onClick={() => setCareerMode("existing_career")}
+                    onClick={() => {
+                      setCareerMode("existing_career");
+                      setConfirmOverwrite(false);
+                    }}
                     className={`px-3 py-1.5 rounded-lg cursor-pointer transition-all ${
                       careerMode === "existing_career"
                         ? "bg-white text-[#0B1F4D] shadow-2xs"
@@ -348,7 +536,10 @@ export function MarketImportWizard({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setCareerMode("new_career")}
+                    onClick={() => {
+                      setCareerMode("new_career");
+                      setConfirmOverwrite(false);
+                    }}
                     className={`px-3 py-1.5 rounded-lg cursor-pointer transition-all flex items-center gap-1 ${
                       careerMode === "new_career"
                         ? "bg-white text-[#0B1F4D] shadow-2xs"
@@ -361,11 +552,21 @@ export function MarketImportWizard({
                 </div>
               </div>
 
+              {autoDetectedNotice && (
+                <div className="p-3 rounded-xl bg-blue-50/90 border border-blue-200 text-[11px] font-semibold text-blue-900 flex items-start gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-[#2F5BFF] shrink-0 mt-0.5" />
+                  <span>{autoDetectedNotice}</span>
+                </div>
+              )}
+
               {careerMode === "existing_career" ? (
                 <div>
                   <select
                     value={selectedCareerId}
-                    onChange={(e) => setSelectedCareerId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedCareerId(e.target.value);
+                      setConfirmOverwrite(false);
+                    }}
                     className="w-full px-4 py-3 bg-white border border-slate-200 rounded-xl text-sm font-bold text-[#0B1F4D] focus:outline-hidden focus:ring-2 focus:ring-blue-500/20"
                   >
                     {careerPaths.map((cp) => (
@@ -381,7 +582,7 @@ export function MarketImportWizard({
                     type="text"
                     value={newCareerName}
                     onChange={(e) => setNewCareerName(e.target.value)}
-                    placeholder="Yeni Meslek Adı (Örn: Veri Mühendisi)"
+                    placeholder="Yeni Meslek Adı (Örn: E-Ticaret Uzmanı)"
                     className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm font-bold text-[#0B1F4D]"
                   />
                   <input
@@ -391,6 +592,50 @@ export function MarketImportWizard({
                     placeholder="Kısa meslek açıklaması (isteğe bağlı)..."
                     className="w-full px-4 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-700"
                   />
+                </div>
+              )}
+
+              {/* UYUMSUZLUK UYARISI KALKANI */}
+              {mismatchInfo.hasMismatch && (
+                <div className="p-4 rounded-2xl bg-rose-50 border-2 border-rose-200 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="text-xs font-extrabold text-rose-900">
+                        Veri Çakışması Uyarısı: Meslek ve Dosya Uyuşmuyor!
+                      </div>
+                      <p className="text-[11px] text-rose-800 leading-relaxed">
+                        {mismatchInfo.reason} Devam ederseniz{" "}
+                        <strong>{selectedCareerObj?.name_tr}</strong> mesleğinin
+                        mevcut yetkinlikleri silinip bu verilerle değiştirilir.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSwitchToSuggestedNewCareer}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#2F5BFF] hover:bg-blue-700 text-white text-xs font-extrabold shadow-xs cursor-pointer transition-all"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>
+                        &ldquo;{mismatchInfo.suggestedCareerName || "Yeni Meslek"}&rdquo; Olarak Yeni Meslek Aç (Önerilen)
+                      </span>
+                    </button>
+                  </div>
+
+                  <label className="flex items-center gap-2 pt-1 text-[11px] font-semibold text-rose-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmOverwrite}
+                      onChange={(e) => setConfirmOverwrite(e.target.checked)}
+                      className="rounded-sm border-rose-300 text-rose-600 focus:ring-rose-500"
+                    />
+                    <span>
+                      Riskin farkındayım, {selectedCareerObj?.name_tr} verisinin üzerine yazılmasını onaylıyorum.
+                    </span>
+                  </label>
                 </div>
               )}
             </div>
@@ -573,12 +818,28 @@ export function MarketImportWizard({
                     <span>Check-Up Havuzundaki Tamamlayıcı Konular</span>
                   </h3>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Bu konular radarda eksen olmaz ancak öğrencinin özdeğerlendirme testinde ve görev önerilerinde yer alır.
+                    Öğrencinin bunalmaması için en yüksek talepli ilk 12 konu (6 Radar + 6 Tamamlayıcı) varsayılan seçilidir.
                   </p>
                 </div>
-                <span className="text-xs font-bold text-slate-500">
-                  {complementaryRows.filter((r) => r.included).length} tamamlayıcı konu dahil
-                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAllComplementary(false)}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-bold text-slate-700 cursor-pointer"
+                  >
+                    Önerilen 12 Konu
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAllComplementary(true)}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-bold text-slate-700 cursor-pointer"
+                  >
+                    Tümünü Seç ({workingRows.length})
+                  </button>
+                  <span className="text-xs font-bold text-slate-500">
+                    {complementaryRows.filter((r) => r.included).length} tamamlayıcı konu dahil
+                  </span>
+                </div>
               </div>
 
               <div className="divide-y divide-slate-100">
@@ -663,7 +924,13 @@ export function MarketImportWizard({
 
               <button
                 type="button"
-                disabled={isSubmitting || includedRows.length < 3}
+                disabled={
+                  isSubmitting ||
+                  includedRows.length < 3 ||
+                  (careerMode === "existing_career" &&
+                    mismatchInfo.hasMismatch &&
+                    !confirmOverwrite)
+                }
                 onClick={() => void handleCommitImport()}
                 className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-[#2F5BFF] to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-black text-xs sm:text-sm shadow-lg shadow-blue-600/25 flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-60"
               >

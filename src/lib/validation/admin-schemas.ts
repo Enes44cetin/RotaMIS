@@ -176,6 +176,7 @@ export const bulkImportMarketSchema = z.object({
   roleFilter: z.string().trim().max(80).default("Geliştirici"),
   totalPostings: z.coerce.number().int().min(0).default(0),
   scopeWarning: z.string().trim().max(500).nullable().optional().default(null),
+  confirmOverwrite: z.boolean().optional().default(false),
   skills: z.array(bulkImportSkillItemSchema).min(3, "En az 3 yetkinlik aktarılmalıdır"),
 });
 

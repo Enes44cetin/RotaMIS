@@ -335,12 +335,15 @@ function computeLevelAndImportance(
  * Seçilen (piyasa, rol) dilimindeki satırları normalize eder,
  * 'egitim_ve_bolum' (diploma istatistikleri) satırlarını ayırır ve
  * en çok istenen 6 mesleki yetkinliği otomatik olarak Radar Ekseni (1..6) olarak işaretler.
+ * Öğrenci Onboarding Check-Up'ının aşırı uzamaması için varsayılan olarak en yüksek talepli
+ * ilk 12 yetkinlik (6 Radar Ekseni + 6 Tamamlayıcı Konu) çekirdek check-up konusu olarak işaretlenir.
  */
 export function normalizeSliceForImport(
   allRows: RawMarketCsvRow[],
   sliceKey: string,
   includeLowDemand = false,
-  radarAxisCount = 6
+  radarAxisCount = 6,
+  maxDefaultCoreTopics = 12
 ): {
   skills: NormalizedMarketSkillItem[];
   educationStats: Array<{ name: string; pct: number; badge: string }>;
@@ -416,6 +419,7 @@ export function normalizeSliceForImport(
   }
 
   let axisCounter = 1;
+  let coreCounter = 0;
   const skills: NormalizedMarketSkillItem[] = deduped.map(({ row: r, mapping }) => {
     const slug = mapping.slug;
     const displayName = mapping.nameTr || r.yetkinlik;
@@ -424,13 +428,17 @@ export function normalizeSliceForImport(
     const { requiredLevel, importance } = computeLevelAndImportance(r.yuzde, r.oncelik);
     const isRadarAxis = radarSlugSet.has(slug);
     const axisOrder = isRadarAxis ? axisCounter++ : null;
+    const isCoreCheckup = isRadarAxis || coreCounter < maxDefaultCoreTopics;
+    if (isCoreCheckup) {
+      coreCounter++;
+    }
 
     const promptTr =
       category === "technical"
-        ? `Sektör ilanlarının %${Math.round(r.yuzde)}'inde aranan ${displayName} teknolojisini projelerde uygulama ve problem çözme düzeyin nedir?`
+        ? `Gerçek projelerde ve sektörel uygulamalarda ${displayName} aracını/teknolojisini kullanma ve problem çözme düzeyin nedir?`
         : category === "business"
-        ? `İş ve yazılım geliştirme süreçlerinde ${displayName} yaklaşımını ve standartlarını uygulama seviyen nedir?`
-        : `Teknik dokümantasyon takibi ve ekip içi iletişimde ${displayName} yetkinliğin hangi düzeyde?`;
+        ? `İş süreçlerinde ve sektörel uygulamalarda ${displayName} yaklaşımını, analizini ve standartlarını uygulama seviyen nedir?`
+        : `Profesyonel iş ortamında, dokümantasyon takibinde ve ekip içi iletişimde ${displayName} yetkinliğin hangi düzeyde?`;
 
     return {
       slug,
@@ -448,7 +456,7 @@ export function normalizeSliceForImport(
       importance,
       isRadarAxis,
       axisOrder,
-      isCoreCheckup: true,
+      isCoreCheckup,
       promptTr,
     };
   });
@@ -459,6 +467,340 @@ export function normalizeSliceForImport(
     totalPostings,
     scopeWarning,
   };
+}
+
+const GENERIC_SLICE_ROLES = new Set([
+  "hepsi",
+  "genel",
+  "tum",
+  "tumu",
+  "tümü",
+  "all",
+  "toplam",
+]);
+
+/**
+ * CSV içindeki kırılımlar (slices) arasından en anlamlı varsayılan kırılımı seçer.
+ * 'Hepsi · Hepsi' yerine mümkünse spesifik rol adı taşıyan veya 'Yerel' piyasa kırılımını önceliklendirir.
+ */
+export function pickPreferredSliceKey(slices: MarketSliceOption[]): string {
+  if (slices.length === 0) return "";
+
+  const specificYerel = slices.find(
+    (s) =>
+      s.piyasa.toLowerCase() === "yerel" &&
+      !GENERIC_SLICE_ROLES.has(s.rol.trim().toLowerCase())
+  );
+  if (specificYerel) return specificYerel.key;
+
+  const specificRole = slices.find(
+    (s) => !GENERIC_SLICE_ROLES.has(s.rol.trim().toLowerCase())
+  );
+  if (specificRole) return specificRole.key;
+
+  const anyYerel = slices.find((s) => s.piyasa.toLowerCase() === "yerel");
+  if (anyYerel) return anyYerel.key;
+
+  return slices[0].key;
+}
+
+export interface CareerDetectionResult {
+  detectedRoleName: string | null;
+  matchedCareerId: string | null;
+  matchedCareerName: string | null;
+  shouldCreateNewCareer: boolean;
+  suggestedNewCareerName: string;
+  suggestedNewCareerDesc: string;
+  detectionSource: "csv_role" | "file_name" | "skill_signature" | "none";
+}
+
+function cleanFileNameToRole(fileName: string): string | null {
+  if (!fileName) return null;
+  const withoutExt = fileName.replace(/\.[a-z0-9]+$/i, "");
+  const normalized = withoutExt
+    .replace(/[_-]+/g, " ")
+    .replace(/\b(rotamis|sektor|sektorel|analiz|analizi|piyasa|ilan|ilanlari|verisi|verileri|rapor|raporu|sablon|sablonu|matris|matrisi|yetkinlik|ozet|tablo|csv|final|v\d+|\d{2,4})\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (normalized.length < 3) return null;
+
+  const lower = normalized.toLocaleLowerCase("tr-TR");
+  if (lower.includes("ticaret") || lower.includes("ecommerce") || lower.includes("e commerce")) {
+    return "E-Ticaret Uzmanı";
+  }
+  if (lower === "yazilim" || lower === "gelistirici" || lower.includes("yazilim gelistirici")) {
+    return "Yazılım Geliştirici";
+  }
+  if (lower.includes("veri analist")) return "Veri Analisti";
+  if (lower.includes("is analist")) return "İş Analisti";
+  if (lower.includes("erp")) return "ERP Danışmanı";
+  if (lower.includes("urun yonetici")) return "Ürün Yöneticisi";
+  if (lower.includes("proje yonetici")) return "BT Proje Yöneticisi";
+
+  // Baş harfleri Türkçe kurallarına göre büyüt
+  return normalized
+    .split(" ")
+    .filter(Boolean)
+    .map(
+      (w) =>
+        w.charAt(0).toLocaleUpperCase("tr-TR") +
+        w.slice(1).toLocaleLowerCase("tr-TR")
+    )
+    .join(" ");
+}
+
+function inferRoleFromSkillSignature(rows: RawMarketCsvRow[]): string | null {
+  const topNames = rows
+    .slice(0, 15)
+    .map((r) => r.yetkinlik.toLocaleLowerCase("tr-TR"));
+
+  const hasEcommerceSignature =
+    topNames.some((n) => n.includes("kampanya") || n.includes("pazaryeri") || n.includes("e-ticaret") || n.includes("eticaret") || n.includes("kategori yönetimi")) ||
+    (topNames.includes("kampanya yönetimi") && topNames.includes("raporlama"));
+
+  if (hasEcommerceSignature) {
+    return "E-Ticaret Uzmanı";
+  }
+
+  return null;
+}
+
+const KNOWN_CAREER_SYNONYMS: Array<{
+  canonicalSlug: string;
+  keywords: string[];
+}> = [
+  {
+    canonicalSlug: "software-developer",
+    keywords: [
+      "yazilim gelistirici",
+      "software developer",
+      "gelistirici",
+      "yazilim muhendisi",
+      "developer",
+      "backend",
+      "fullstack",
+    ],
+  },
+  {
+    canonicalSlug: "data-analyst",
+    keywords: ["veri analisti", "data analyst", "veri analizi", "bi analisti"],
+  },
+  {
+    canonicalSlug: "business-analyst",
+    keywords: ["is analisti", "business analyst", "is analizi"],
+  },
+  {
+    canonicalSlug: "erp-consultant",
+    keywords: ["erp danismani", "erp uzmani", "sap danismani", "erp consultant"],
+  },
+  {
+    canonicalSlug: "product-manager",
+    keywords: ["urun yoneticisi", "product manager", "product owner"],
+  },
+  {
+    canonicalSlug: "it-project-manager",
+    keywords: ["bt proje yoneticisi", "proje yoneticisi", "it project manager"],
+  },
+  {
+    canonicalSlug: "e-ticaret-uzmani",
+    keywords: ["e-ticaret uzmani", "eticaret uzmani", "e ticaret uzmani", "e-ticaret", "eticaret"],
+  },
+];
+
+/**
+ * Yüklenen CSV dosyasının rol sütununu, dosya adını ve çekirdek yetkinlik imzasını
+ * inceleyerek hangi mesleğe ait olduğunu tespit eder. Mevcut mesleklerde yoksa
+ * otomatik olarak "Yeni Meslek Ekle" moduna geçilmesini sağlar.
+ */
+export function detectCareerForCsv(
+  fileName: string,
+  slices: MarketSliceOption[],
+  rows: RawMarketCsvRow[],
+  existingCareers: Array<{ id: string; name_tr: string; slug: string }>
+): CareerDetectionResult {
+  // 1. CSV'deki 'rol' kolonundan anlamlı bir meslek adı ara
+  const specificSlice = slices.find(
+    (s) => !GENERIC_SLICE_ROLES.has(s.rol.trim().toLowerCase())
+  );
+  let rawRoleName: string | null = specificSlice ? specificSlice.rol.trim() : null;
+  let source: CareerDetectionResult["detectionSource"] = rawRoleName
+    ? "csv_role"
+    : "none";
+
+  // Kısa rol isimlerini tam meslek adına genişlet ("Geliştirici" -> "Yazılım Geliştirici", "E-Ticaret" -> "E-Ticaret Uzmanı")
+  if (rawRoleName) {
+    const rSlug = slugifyTr(rawRoleName);
+    if (rSlug === "gelistirici" || rSlug === "muhendis") {
+      rawRoleName = "Yazılım Geliştirici";
+    } else if (rSlug === "e-ticaret" || rSlug === "eticaret") {
+      rawRoleName = "E-Ticaret Uzmanı";
+    }
+  }
+
+  // 2. CSV 'rol' kolonu "Hepsi" / "Genel" ise dosya adına bak
+  if (!rawRoleName) {
+    const fromFile = cleanFileNameToRole(fileName);
+    if (fromFile) {
+      rawRoleName = fromFile;
+      source = "file_name";
+    }
+  }
+
+  // 3. Dosya adı da genel ise ("analiz.csv" vb.) yetkinlik imzasına bak
+  if (!rawRoleName) {
+    const fromSig = inferRoleFromSkillSignature(rows);
+    if (fromSig) {
+      rawRoleName = fromSig;
+      source = "skill_signature";
+    }
+  }
+
+  if (!rawRoleName) {
+    return {
+      detectedRoleName: null,
+      matchedCareerId: null,
+      matchedCareerName: null,
+      shouldCreateNewCareer: false,
+      suggestedNewCareerName: "",
+      suggestedNewCareerDesc: "",
+      detectionSource: "none",
+    };
+  }
+
+  const targetSlug = slugifyTr(rawRoleName);
+  const targetClean = targetSlug.replace(/-/g, " ");
+
+  // Mevcut kariyer rotalarıyla doğrudan veya eşanlamlılar üzerinden eşleştir
+  let matched = existingCareers.find((cp) => {
+    const cpSlug = slugifyTr(cp.name_tr);
+    return (
+      cp.slug === targetSlug ||
+      cpSlug === targetSlug ||
+      cpSlug.includes(targetSlug) ||
+      targetSlug.includes(cpSlug)
+    );
+  });
+
+  if (!matched) {
+    const synGroup = KNOWN_CAREER_SYNONYMS.find((g) =>
+      g.keywords.some((kw) => targetClean.includes(kw) || kw.includes(targetClean))
+    );
+    if (synGroup) {
+      matched = existingCareers.find(
+        (cp) =>
+          cp.slug === synGroup.canonicalSlug ||
+          slugifyTr(cp.name_tr) === synGroup.canonicalSlug
+      );
+    }
+  }
+
+  if (matched) {
+    return {
+      detectedRoleName: rawRoleName,
+      matchedCareerId: matched.id,
+      matchedCareerName: matched.name_tr,
+      shouldCreateNewCareer: false,
+      suggestedNewCareerName: matched.name_tr,
+      suggestedNewCareerDesc: "",
+      detectionSource: source,
+    };
+  }
+
+  // Eşleşen mevcut bir meslek yoksa -> Yeni Meslek!
+  const defaultDesc =
+    targetSlug.includes("ticaret")
+      ? "Dijital pazaryeri operasyonlarını, kampanya ve kategori yönetimini, satış hunisi optimizasyonunu ve e-ticaret veri analitiğini uçtan uca yönetir."
+      : `${rawRoleName} alanı için sektör iş ilanı analizleriyle oluşturulmuş kariyer rotası.`;
+
+  return {
+    detectedRoleName: rawRoleName,
+    matchedCareerId: null,
+    matchedCareerName: null,
+    shouldCreateNewCareer: true,
+    suggestedNewCareerName: rawRoleName,
+    suggestedNewCareerDesc: defaultDesc,
+    detectionSource: source,
+  };
+}
+
+/**
+ * Seçili mevcut meslek ile yüklenen CSV verisi arasında uyumsuzluk olup olmadığını denetler.
+ * Örneğin 'Yazılım Geliştirici' seçiliyken E-Ticaret veya bambaşka bir rolün CSV'si yüklendiyse
+ * sessizce üzerine yazılmasını engellemek için uyarı üretir.
+ */
+export function checkCareerCsvMismatch(params: {
+  selectedCareer: { id: string; name_tr: string; slug: string } | undefined;
+  detection: CareerDetectionResult;
+  radarSkills: NormalizedMarketSkillItem[];
+}): {
+  hasMismatch: boolean;
+  reason: string | null;
+  suggestedCareerName: string | null;
+} {
+  const { selectedCareer, detection, radarSkills } = params;
+  if (!selectedCareer) {
+    return { hasMismatch: false, reason: null, suggestedCareerName: null };
+  }
+
+  // 1. Algılanan meslek yeni bir meslekse veya başka bir mevcut meslekse
+  if (detection.shouldCreateNewCareer && detection.suggestedNewCareerName) {
+    return {
+      hasMismatch: true,
+      reason: `Yüklenen CSV dosyası "${detection.suggestedNewCareerName}" mesleğine ait görünüyor ancak şu an "${selectedCareer.name_tr}" mesleğini güncelleme modundasınız.`,
+      suggestedCareerName: detection.suggestedNewCareerName,
+    };
+  }
+
+  if (
+    detection.matchedCareerId &&
+    detection.matchedCareerId !== selectedCareer.id
+  ) {
+    return {
+      hasMismatch: true,
+      reason: `Yüklenen CSV verisi "${detection.matchedCareerName}" mesleğine ait ancak hedef olarak "${selectedCareer.name_tr}" seçili.`,
+      suggestedCareerName: detection.matchedCareerName,
+    };
+  }
+
+  // 2. Yazılım Geliştirici seçiliyken çekirdek yazılım becerilerinden (SQL, Git, .NET, Java, JS, Python, REST API, OOP, Docker) hiçbiri radarda yoksa
+  const isSoftwareDevSelected =
+    selectedCareer.slug === "software-developer" ||
+    slugifyTr(selectedCareer.name_tr).includes("yazilim");
+
+  if (isSoftwareDevSelected && radarSkills.length >= 3) {
+    const devCoreSlugs = new Set([
+      "sql",
+      "git",
+      "dotnet-csharp",
+      "rest-api",
+      "oop-solid",
+      "docker-cicd",
+      "java-spring",
+      "javascript-ts",
+      "python",
+      "microservices-messaging",
+      "testing-quality",
+    ]);
+    const matchingDevCount = radarSkills.filter((s) =>
+      devCoreSlugs.has(s.slug)
+    ).length;
+
+    if (matchingDevCount === 0) {
+      const topNames = radarSkills
+        .slice(0, 3)
+        .map((s) => s.nameTr)
+        .join(", ");
+      return {
+        hasMismatch: true,
+        reason: `Yüklenen dosyadaki çekirdek radar yetkinlikleri (${topNames}) "${selectedCareer.name_tr}" mesleğinin teknik profiliyle uyuşmuyor.`,
+        suggestedCareerName:
+          detection.detectedRoleName || "Yeni Kariyer Rotası",
+      };
+    }
+  }
+
+  return { hasMismatch: false, reason: null, suggestedCareerName: null };
 }
 
 /**

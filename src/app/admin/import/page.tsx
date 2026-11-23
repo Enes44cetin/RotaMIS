@@ -14,7 +14,9 @@ export default async function AdminMarketImportPage() {
   const [{ data: careerPaths }, { data: rawBatches }] = await Promise.all([
     supabase
       .from("career_paths")
-      .select("id, name_tr, slug")
+      .select(
+        "id, name_tr, slug, total_postings, market_summary, requirements:career_path_skill_requirements(count)"
+      )
       .eq("is_active", true)
       .order("sort_order"),
     supabase
@@ -35,6 +37,23 @@ export default async function AdminMarketImportPage() {
       .order("created_at", { ascending: false })
       .limit(6),
   ]);
+
+  const devPath = (careerPaths || []).find(
+    (c) => c.slug === "software-developer"
+  );
+  const devReqCount =
+    (devPath?.requirements as unknown as { count: number }[])?.[0]?.count ?? 0;
+  const hasEcommerceCareerNow = (careerPaths || []).some(
+    (c) =>
+      c.slug === "e-ticaret-uzmani" ||
+      c.name_tr.toLocaleLowerCase("tr-TR").includes("ticaret")
+  );
+  const hasMixedDeveloperData =
+    Boolean(devPath) &&
+    (devReqCount > 15 ||
+      devPath?.total_postings === 50 ||
+      (devPath?.market_summary || "").includes("Hepsi Piyasa") ||
+      !hasEcommerceCareerNow);
 
   const recentBatches = (rawBatches || []).map((b) => {
     const careerRel = b.career as unknown as { name_tr: string } | null;
@@ -67,6 +86,7 @@ export default async function AdminMarketImportPage() {
       <MarketImportWizard
         careerPaths={careerPaths || []}
         recentBatches={recentBatches}
+        hasMixedDeveloperData={hasMixedDeveloperData}
       />
     </div>
   );
