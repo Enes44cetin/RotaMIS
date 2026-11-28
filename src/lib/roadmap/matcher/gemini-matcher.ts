@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import type {
+  CatalogResourceCandidate,
   MatchedResourceItem,
   MatcherInput,
   MatcherOutput,
@@ -8,30 +9,59 @@ import type {
 
 const DEFAULT_GEMINI_MODEL = "gemini-1.5-flash";
 
+export type GeminiClientLike = {
+  models: {
+    generateContent: (args: any) => Promise<{ text?: string | null }>;
+  };
+};
+
+export interface GeminiResourceMatcherOptions {
+  apiKey?: string;
+  client?: GeminiClientLike;
+}
+
 export class GeminiResourceMatcher implements ResourceMatcher {
   public get version(): string {
     const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
     return `${model}-v1`;
   }
-  private ai: GoogleGenAI | null = null;
+  private ai: GeminiClientLike | null = null;
 
-  constructor(apiKey?: string) {
-    const key = apiKey || process.env.GEMINI_API_KEY;
-    if (key) {
-      this.ai = new GoogleGenAI({ apiKey: key });
+  constructor(
+    apiKeyOrOptions?: string | GeminiResourceMatcherOptions,
+    customClient?: GeminiClientLike
+  ) {
+    if (typeof apiKeyOrOptions === "object" && apiKeyOrOptions !== null) {
+      if (apiKeyOrOptions.client) {
+        this.ai = apiKeyOrOptions.client;
+      } else if (apiKeyOrOptions.apiKey) {
+        this.ai = new GoogleGenAI({ apiKey: apiKeyOrOptions.apiKey }) as unknown as GeminiClientLike;
+      }
+    } else if (customClient) {
+      this.ai = customClient;
+    } else {
+      const key = apiKeyOrOptions || process.env.GEMINI_API_KEY;
+      if (key) {
+        this.ai = new GoogleGenAI({ apiKey: key }) as unknown as GeminiClientLike;
+      }
     }
   }
 
-  private getAI(): GoogleGenAI {
+  public setAIClient(client: GeminiClientLike | null): void {
+    this.ai = client;
+  }
+
+  private getAI(): GeminiClientLike {
+    if (this.ai) {
+      return this.ai;
+    }
     const key = process.env.GEMINI_API_KEY;
     if (!key) {
       throw new Error(
         "GEMINI_API_KEY tanımlanmamış. Lütfen .env.local dosyasında GEMINI_API_KEY anahtarını girin."
       );
     }
-    if (!this.ai) {
-      this.ai = new GoogleGenAI({ apiKey: key });
-    }
+    this.ai = new GoogleGenAI({ apiKey: key }) as unknown as GeminiClientLike;
     return this.ai;
   }
 
@@ -53,6 +83,17 @@ export class GeminiResourceMatcher implements ResourceMatcher {
 
     // Açığı olup katalogda uygun kullanılmamış kaynağı kalmayan becerileri belirle
     const activeGaps = skillGaps.filter((g) => g.gap > 0);
+
+    // 0. Öğrencinin hiçbir beceri açığı yoksa (tüm sorular 5/5 vb.) doğrudan 0 görev dön (rule-matcher ile uyum)
+    if (activeGaps.length === 0) {
+      return {
+        matcherVersion: this.version,
+        items: [],
+        focusSkillIds: [],
+        exhaustedSkillIds: [],
+      };
+    }
+
     const exhaustedSkillIds: string[] = [];
     for (const gap of activeGaps.slice(0, 4)) {
       const hasAnyUnusedForSkill = availableCatalog.some((r) =>
@@ -177,18 +218,27 @@ GÖREVİN VE KURALLAR:
     const candidateMap = new Map(availableCatalog.map((c) => [c.id, c]));
     const validIds = new Set(availableCatalog.map((c) => c.id));
 
-    // Doğrulama: Model halüsinasyon görüp listede olmayan id üretirse filtrele, tekrarları önle
+    // Doğrulama: Model halüsinasyon görüp listede olmayan id üretirse filtrele,
+    // tekrarları önle ve tek beceriye en fazla 2 görev sınırını kod düzeyinde uygula.
     const seenIds = new Set<string>();
-    const items: MatchedResourceItem[] = [];
+    const sprintSkillCount = new Map<string, number>();
+    const validCandidates: Array<{
+      resourceId: string;
+      skillId: string | null;
+      reasonCode: string;
+      difficulty: number;
+      effectiveLevel: number;
+      sortOrder: number;
+    }> = [];
 
     for (const rawId of parsed.selectedTaskIds || []) {
       const id = typeof rawId === "string" ? rawId.trim() : "";
       if (validIds.has(id) && !seenIds.has(id)) {
-        seenIds.add(id);
         const resource = candidateMap.get(id);
+        if (!resource) continue;
 
         let matchedSkillId: string | null = null;
-        const resSkills = resource?.resource_skills || [];
+        const resSkills = resource.resource_skills || [];
         const matchingGap = resSkills.find((rs) =>
           activeGaps.some((g) => g.skill_id === rs.skill_id)
         );
@@ -199,31 +249,59 @@ GÖREVİN VE KURALLAR:
           matchedSkillId = resSkills[0].skill_id;
         }
 
-        items.push({
+        // Kural: Tek bir beceriye aynı sprintte en fazla 2 görev verilebilir
+        if (matchedSkillId) {
+          const currentCount = sprintSkillCount.get(matchedSkillId) || 0;
+          if (currentCount >= 2) {
+            continue;
+          }
+        }
+
+        seenIds.add(id);
+        if (matchedSkillId) {
+          sprintSkillCount.set(
+            matchedSkillId,
+            (sprintSkillCount.get(matchedSkillId) || 0) + 1
+          );
+        }
+
+        const minLevel = matchingGap ? matchingGap.min_level : 1;
+        validCandidates.push({
           resourceId: id,
           skillId: matchedSkillId,
           reasonCode: "gemini_pedagogical_match",
+          difficulty: resource.difficulty || 1,
+          effectiveLevel: minLevel,
+          sortOrder: resource.sort_order || 0,
         });
 
-        if (items.length >= 6) break;
+        if (validCandidates.length >= targetCount) break;
       }
     }
 
-    // Odak becerileri doğrula
-    const validSkillIds = new Set(skillGaps.map((g) => g.skill_id));
-    let focusSkillIds: string[] = (parsed.focusSkillIds || [])
-      .filter((id: string) => typeof id === "string" && validSkillIds.has(id.trim()))
-      .slice(0, 3);
+    // Pedagojik sıralama: Kolaydan zora doğru (difficulty -> min_level -> sort_order)
+    validCandidates.sort((a, b) => {
+      if (a.difficulty !== b.difficulty) return a.difficulty - b.difficulty;
+      if (a.effectiveLevel !== b.effectiveLevel) return a.effectiveLevel - b.effectiveLevel;
+      return a.sortOrder - b.sortOrder;
+    });
 
-    if (focusSkillIds.length === 0) {
-      focusSkillIds = Array.from(
-        new Set(
-          items
-            .map((item) => item.skillId)
-            .filter((id): id is string => Boolean(id))
-        )
-      ).slice(0, 3);
-    }
+    const items: MatchedResourceItem[] = validCandidates
+      .slice(0, 6)
+      .map(({ resourceId, skillId, reasonCode }) => ({
+        resourceId,
+        skillId,
+        reasonCode,
+      }));
+
+    // Odak becerileri: Yalnızca seçilen görevlerin bağlı olduğu becerilerden türet (kural motoruyla tam uyum)
+    const focusSkillIds = Array.from(
+      new Set(
+        items
+          .map((item) => item.skillId)
+          .filter((id): id is string => Boolean(id))
+      )
+    ).slice(0, 4);
 
     return {
       matcherVersion: this.version,
