@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from "@google/genai";
+import { filterEligibleCatalogForGaps } from "./rule-matcher.ts";
 import type {
   CatalogResourceCandidate,
   MatchedResourceItem,
@@ -7,7 +8,7 @@ import type {
   ResourceMatcher,
 } from "./types";
 
-const DEFAULT_GEMINI_MODEL = "gemini-1.5-flash";
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 
 export type GeminiClientLike = {
   models: {
@@ -76,15 +77,8 @@ export class GeminiResourceMatcher implements ResourceMatcher {
       learningStyle,
     } = input;
 
-    // 1. Daha önce kullanılan kaynakları ele
-    const availableCatalog = catalogResources.filter(
-      (r) => !usedResourceIds.has(r.id)
-    );
-
-    // Açığı olup katalogda uygun kullanılmamış kaynağı kalmayan becerileri belirle
-    const activeGaps = skillGaps.filter((g) => g.gap > 0);
-
     // 0. Öğrencinin hiçbir beceri açığı yoksa (tüm sorular 5/5 vb.) doğrudan 0 görev dön (rule-matcher ile uyum)
+    const activeGaps = skillGaps.filter((g) => g.gap > 0);
     if (activeGaps.length === 0) {
       return {
         matcherVersion: this.version,
@@ -93,6 +87,13 @@ export class GeminiResourceMatcher implements ResourceMatcher {
         exhaustedSkillIds: [],
       };
     }
+
+    // 1. Daha önce kullanılanları ve öğrencinin mevcut seviyesinin altında kalan kaynakları ele
+    const availableCatalog = filterEligibleCatalogForGaps(
+      catalogResources,
+      skillGaps,
+      usedResourceIds
+    );
 
     const exhaustedSkillIds: string[] = [];
     for (const gap of activeGaps.slice(0, 4)) {
@@ -113,36 +114,70 @@ export class GeminiResourceMatcher implements ResourceMatcher {
       };
     }
 
-    // 2. Sprint için hedef görev sayısı hesapla (Örn: 3 ila 5 görev)
-    const targetCount =
+    // 2. Sprint için hedef ve minimum görev sayısını hesapla (beceri başına max 2 görev kuralını dikkate alarak)
+    const rawTargetCount =
       weeklyHours && weeklyHours >= 14
         ? 5
         : weeklyHours && weeklyHours <= 5
           ? 3
           : 4;
 
-    // 3. LLM için sadeleştirilmiş ve pedagojik Prompt Context hazırla
+    const skillCapCounts = new Map<string, number>();
+    for (const res of availableCatalog) {
+      const matchedLink = (res.resource_skills || []).find((rs) =>
+        activeGaps.some((g) => g.skill_id === rs.skill_id)
+      );
+      const sid = matchedLink?.skill_id || res.resource_skills?.[0]?.skill_id;
+      if (sid) {
+        skillCapCounts.set(sid, (skillCapCounts.get(sid) || 0) + 1);
+      }
+    }
+
+    let maxTasksUnderSkillCap = 0;
+    for (const count of skillCapCounts.values()) {
+      maxTasksUnderSkillCap += Math.min(2, count);
+    }
+    if (maxTasksUnderSkillCap === 0) {
+      maxTasksUnderSkillCap = availableCatalog.length;
+    }
+
+    const targetCount = Math.min(
+      rawTargetCount,
+      availableCatalog.length,
+      maxTasksUnderSkillCap
+    );
+    const minRequiredCount = Math.min(3, targetCount);
+
+    // 3. Prompt şişmesini önlemek için en yüksek öncelikli 8 beceri açığına odaklan
+    const topActiveGaps = activeGaps.slice(0, 8);
+    const topGapSkillIds = new Set(topActiveGaps.map((g) => g.skill_id));
+    const focusedCatalog = availableCatalog.filter((r) =>
+      (r.resource_skills || []).some((rs) => topGapSkillIds.has(rs.skill_id))
+    );
+    const promptCatalog =
+      focusedCatalog.length >= targetCount * 2
+        ? focusedCatalog
+        : availableCatalog;
+
+    // 4. LLM için sadeleştirilmiş ve pedagojik Prompt Context hazırla
     const prompt = `
 Sen uzman bir YBS (Yönetim Bilişim Sistemleri) Eğitim Danışmanı ve Müfredat Mimarı'sın.
 Öğrenci Sprint #${sprintNumber} aşamasındadır.
 
 ÖĞRENCİ PROFİLİ:
-- Haftalık Çalışma Kapasitesi: ~${weeklyHours || 6} Saat
+- Haftalık Çalışma Kapasitesi: ~${weeklyHours || 6} Saat (Hedef Görev Adedi: ${targetCount})
 - Öğrenme Tercihi: ${learningStyle || "Karışık (mixed)"}
 - En Yüksek Beceri Açıkları (Öncelikli):
 ${JSON.stringify(
-      skillGaps
-        .filter((g) => g.gap > 0)
-        .slice(0, 6)
-        .map((g) => ({
-          skill_id: g.skill_id,
-          skill_slug: g.skill_slug,
-          name: g.name_tr,
-          current_level: g.current_level,
-          required_level: g.required_level,
-          gap: g.gap,
-          importance: g.importance,
-        })),
+      topActiveGaps.map((g) => ({
+        skill_id: g.skill_id,
+        skill_slug: g.skill_slug,
+        name: g.name_tr,
+        current_level: g.current_level,
+        required_level: g.required_level,
+        gap: g.gap,
+        importance: g.importance,
+      })),
       null,
       2
     )}
@@ -159,11 +194,10 @@ ${JSON.stringify(
 
 KATALOGDAKİ KULLANILABİLİR GÖREVLER (SADECE VE SADECE BU LİSTEDEKİ ID'LERİ KULLAN):
 ${JSON.stringify(
-      availableCatalog.map((c) => ({
+      promptCatalog.map((c) => ({
         id: c.id,
         title: c.title,
         type: c.resource_type,
-        hours: c.estimated_hours,
         difficulty: c.difficulty,
         skills: c.resource_skills,
       })),
@@ -172,14 +206,14 @@ ${JSON.stringify(
     )}
 
 GÖREVİN VE KURALLAR:
-1. Yukarıdaki katalogdan en fazla ${targetCount} adet görev seç.
+1. Yukarıdaki katalogdan hedef olarak ${targetCount} adet (en az ${minRequiredCount} adet) görev seç. Haftalık çalışma saati hedef görev adedini belirlemek için zaten kullanılmıştır; seçilen görev sayısını kesinlikle ${minRequiredCount} adedin altına düşürme.
 2. Kolaydan zora doğru pedagojik bir sıra oluştur (ısınma/teoriden uygulamaya doğru).
 3. Aynı sprintte tek beceriye en fazla 2 görev vererek dengeli bir dağılım sağla.
 4. KESİNLİKLE YENİ GÖREV VEYA ID UYDURMA. Sadece listedeki geçerli 'id' değerlerini kullan.
 5. Bu sprintte odaklanılan 1-3 becerinin UUID'sini 'focusSkillIds' dizisinde döndür.
 `;
 
-    // 4. Structured JSON Çıktısı iste (30 sn üst sınır — aşılırsa rule-v1 yedek motoruna düşer)
+    // 5. Structured JSON Çıktısı iste (15 sn üst sınır — aşılırsa rule-v1 yedek motoruna düşer)
     const ai = this.getAI();
     const modelName = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
 
@@ -187,7 +221,7 @@ GÖREVİN VE KURALLAR:
       model: modelName,
       contents: prompt,
       config: {
-        abortSignal: AbortSignal.timeout(30_000),
+        abortSignal: AbortSignal.timeout(15_000),
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,

@@ -539,3 +539,103 @@ test("Ek Güvenlik: setRegisteredMatcher ve ROTAMIS_MATCHER_MODE='gemini' ile or
     restore();
   }
 });
+
+test("13. Tek beceri açığı olan öğrencide (max 2 görev sınırı) Gemini 2 görev döndürdüğünde fallback'e düşmeden kabul edilmeli", async () => {
+  const singleGap: MatcherSkillGap[] = [
+    {
+      skill_id: "s-sql",
+      skill_slug: "sql",
+      name_tr: "SQL",
+      current_level: 1,
+      required_level: 5,
+      importance: 3,
+      gap: 4,
+    },
+    {
+      skill_id: "s-git",
+      skill_slug: "git",
+      name_tr: "Git",
+      current_level: 4,
+      required_level: 4,
+      importance: 3,
+      gap: 0,
+    },
+    {
+      skill_id: "s-erp",
+      skill_slug: "erp",
+      name_tr: "ERP Sistemleri",
+      current_level: 3,
+      required_level: 2,
+      importance: 2,
+      gap: 0,
+    },
+  ];
+
+  // Katalogda SQL için 3 kaynak var ama tek beceriye en fazla 2 görev kuralı nedeniyle yasal tavan 2'dir.
+  const client = createMockClient({
+    selectedTaskIds: ["sql-t1", "sql-t2"],
+    focusSkillIds: ["s-sql"],
+    pedagogicalReasoning: "Tek zayıf beceri olan SQL için 2 kademeli görev",
+  });
+  const mockGemini = new GeminiResourceMatcher({ client });
+  const spy = createSpyRuleMatcher();
+
+  const input = buildStandardInput({
+    skillGaps: singleGap,
+    weeklyHours: 8,
+  });
+
+  const result = await matchResourcesForNextSprint(input, {
+    matcher: mockGemini,
+    fallbackMatcher: spy.matcher,
+  });
+
+  assert.equal(
+    spy.getCalls(),
+    0,
+    "Tek beceri açığında 2 görev döndüğünde Rule Matcher fallback ÇAĞRILMAMALIDIR"
+  );
+  assert.notEqual(result.matcherVersion, "rule-v1");
+  assert.deepEqual(
+    result.items.map((i) => i.resourceId),
+    ["sql-t1", "sql-t2"]
+  );
+});
+
+test("14. GeminiResourceMatcher doğrudan çağrıldığında bile öğrencinin mevcut seviyesinin altındaki veya açığı olmayan kaynakları elemeli", async () => {
+  const highSqlGap: MatcherSkillGap[] = [
+    {
+      skill_id: "s-sql",
+      skill_slug: "sql",
+      name_tr: "SQL",
+      current_level: 4,
+      required_level: 5,
+      importance: 3,
+      gap: 1,
+    },
+    {
+      skill_id: "s-git",
+      skill_slug: "git",
+      name_tr: "Git",
+      current_level: 4,
+      required_level: 4,
+      importance: 3,
+      gap: 0,
+    },
+  ];
+
+  // Model yanlışlıkla seviye altı (sql-t1, sql-t2) veya açığı 0 olan (git-t1) görevleri seçse bile sadece sql-t3 kalmalı
+  const client = createMockClient({
+    selectedTaskIds: ["sql-t1", "sql-t2", "sql-t3", "git-t1"],
+    focusSkillIds: ["s-sql", "s-git"],
+  });
+  const matcher = new GeminiResourceMatcher({ client });
+  const input = buildStandardInput({ skillGaps: highSqlGap });
+
+  const result = await matcher.selectResources(input);
+
+  assert.deepEqual(
+    result.items.map((i) => i.resourceId),
+    ["sql-t3"]
+  );
+});

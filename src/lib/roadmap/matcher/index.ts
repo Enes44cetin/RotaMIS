@@ -1,4 +1,4 @@
-import { ruleMatcher } from "./rule-matcher.ts";
+import { ruleMatcher, filterEligibleCatalogForGaps } from "./rule-matcher.ts";
 import { geminiMatcher, GeminiResourceMatcher } from "./gemini-matcher.ts";
 import type { MatcherInput, MatcherOutput, ResourceMatcher } from "./types.ts";
 
@@ -51,13 +51,59 @@ function getSafeErrorCode(err: unknown): string {
 }
 
 /**
+ * Tek bir beceriye aynı sprintte en fazla 2 görev verilebildiği için,
+ * aktif beceri açıkları (gap > 0) ve kullanılabilir katalog kaynakları üzerinden
+ * bu sprintte kurallara uygun olarak seçilebilecek maksimum görev tavanını hesaplar.
+ */
+export function computeMaxPossibleTasksUnderSkillCap(input: MatcherInput): number {
+  const eligibleCatalog = filterEligibleCatalogForGaps(
+    input.catalogResources,
+    input.skillGaps,
+    input.usedResourceIds
+  );
+
+  if (eligibleCatalog.length === 0) return 0;
+
+  const activeGapIds = new Set(
+    input.skillGaps.filter((g) => g.gap > 0).map((g) => g.skill_id)
+  );
+
+  const skillResourceCounts = new Map<string, number>();
+  let unlinkedCount = 0;
+
+  for (const res of eligibleCatalog) {
+    const links = res.resource_skills || [];
+    const matchingLink = links.find((rs) => activeGapIds.has(rs.skill_id));
+    const chosenSkillId = matchingLink
+      ? matchingLink.skill_id
+      : links.length > 0
+        ? links[0].skill_id
+        : null;
+
+    if (chosenSkillId) {
+      skillResourceCounts.set(
+        chosenSkillId,
+        (skillResourceCounts.get(chosenSkillId) || 0) + 1
+      );
+    } else {
+      unlinkedCount++;
+    }
+  }
+
+  let maxUnderCap = unlinkedCount;
+  for (const count of skillResourceCounts.values()) {
+    maxUnderCap += Math.min(2, count);
+  }
+
+  return Math.min(eligibleCatalog.length, maxUnderCap);
+}
+
+/**
  * AI motorunun döndürdüğü görev sayısının pedagojik olarak yeterli olup olmadığını
- * belirler (katalogda yeterli kaynak varsa en az 3 görev beklenir).
+ * belirler (katalogda ve beceri başına 2 görev sınırında yeterli kaynak varsa en az 3 görev beklenir).
  */
 function computeMinimumRequiredTasks(input: MatcherInput): number {
-  const unusedCatalogCount = input.catalogResources.filter(
-    (r) => !input.usedResourceIds.has(r.id)
-  ).length;
+  const maxLegalTasks = computeMaxPossibleTasksUnderSkillCap(input);
 
   const targetCount = !input.weeklyHours
     ? 4
@@ -67,7 +113,7 @@ function computeMinimumRequiredTasks(input: MatcherInput): number {
         ? 5
         : 4;
 
-  return Math.min(3, targetCount, unusedCatalogCount);
+  return Math.min(3, targetCount, maxLegalTasks);
 }
 
 export async function matchResourcesForNextSprint(
