@@ -23,6 +23,8 @@ interface DashboardPageProps {
   }>;
 }
 
+export const maxDuration = 30;
+
 export default async function DashboardPage({
   searchParams,
 }: DashboardPageProps) {

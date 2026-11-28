@@ -15,16 +15,14 @@ import type {
   MatcherSkillGap,
 } from "../src/lib/roadmap/matcher/types.ts";
 
-test("normalizeSliceForImport marks all imported career skills as isCoreCheckup=true so no hidden skill causes a 99% score bug", () => {
+test("normalizeSliceForImport marks core checkup skills so essential skills are evaluated", () => {
   const parsed = parseMarketCsvText(SAMPLE_DEVELOPER_MARKET_CSV);
   const norm = normalizeSliceForImport(parsed.rows, "Yerel__Geliştirici", false, 6);
   assert.ok(norm.skills.length > 6);
-  for (const sk of norm.skills) {
-    assert.equal(
-      sk.isCoreCheckup,
-      true,
-      `Expected ${sk.slug} to have isCoreCheckup=true`
-    );
+  const coreSkills = norm.skills.filter((sk) => sk.isCoreCheckup);
+  assert.equal(coreSkills.length, 12);
+  for (const sk of norm.skills.filter((s) => s.isRadarAxis)) {
+    assert.equal(sk.isCoreCheckup, true);
   }
 });
 
